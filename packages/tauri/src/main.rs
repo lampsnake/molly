@@ -11,6 +11,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tauri::{
+    ipc::CapabilityBuilder,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use tauri::{webview::NewWindowResponse, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 use windows_sys::Win32::{
     System::Threading::CREATE_NO_WINDOW,
@@ -217,8 +222,97 @@ fn start(home: &Path) -> Result<(Service, u16, Url), &'static str> {
     Ok((service, port, url))
 }
 
+struct Background(std::path::PathBuf);
+
+impl Background {
+    fn enabled(&self) -> bool {
+        matches!(self.0.try_exists(), Ok(false))
+    }
+
+    fn hide_on_close(&self, tray: bool) -> bool {
+        tray && self.enabled()
+    }
+
+    fn update(&self, enabled: bool) -> io::Result<bool> {
+        if enabled {
+            match std::fs::remove_file(&self.0) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                result => result?,
+            }
+        } else {
+            std::fs::write(&self.0, b"")?;
+        }
+        Ok(enabled)
+    }
+}
+
+#[tauri::command]
+fn background(setting: tauri::State<'_, Background>, enabled: Option<bool>) -> Result<bool, ()> {
+    match enabled {
+        Some(value) => setting.update(value).map_err(|_| ()),
+        None => Ok(setting.enabled()),
+    }
+}
+
+fn restore(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn create_tray(app: &tauri::App, icon: tauri::image::Image<'_>) -> tauri::Result<()> {
+    let russian =
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 0x19;
+    let open = MenuItem::with_id(
+        app,
+        "open",
+        if russian {
+            "Открыть Molly"
+        } else {
+            "Open Molly"
+        },
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(
+        app,
+        "quit",
+        if russian { "Выйти" } else { "Quit" },
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    TrayIconBuilder::with_id("molly")
+        .icon(icon)
+        .tooltip("Molly")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => restore(app),
+            "quit" => app.exit(0),
+            _ => (),
+        })
+        .on_tray_icon_event(|tray, event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                restore(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn run() -> Result<(), &'static str> {
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![background])
         .build(tauri::generate_context!())
         .map_err(|_| "Cannot initialize Molly. Check the WebView2 runtime.")?;
     let home = app
@@ -227,7 +321,21 @@ fn run() -> Result<(), &'static str> {
         .map_err(|_| "Cannot locate Molly data.")?
         .join("home");
     let (service, port, url) = start(&home)?;
-    WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url))
+    app.manage(Background(home.join("quit-on-close")));
+    let tray = app
+        .default_window_icon()
+        .is_some_and(|icon| create_tray(&app, icon.clone()).is_ok());
+    if tray {
+        app.add_capability(
+            CapabilityBuilder::new("tray-setting")
+                .local(false)
+                .remote(format!("http://127.0.0.1:{port}/*"))
+                .window("main")
+                .permission("allow-background"),
+        )
+        .map_err(|_| "Cannot initialize the background setting.")?;
+    }
+    let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::External(url))
         .title("Molly")
         .inner_size(1200.0, 800.0)
         .on_navigation(move |url| local(url, port))
@@ -237,6 +345,18 @@ fn run() -> Result<(), &'static str> {
         })
         .build()
         .map_err(|_| "Cannot open the Molly window. Check the WebView2 runtime.")?;
+    let handle = app.handle().clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if handle.state::<Background>().hide_on_close(tray)
+                && handle
+                    .get_webview_window("main")
+                    .is_some_and(|window| window.hide().is_ok())
+            {
+                api.prevent_close();
+            }
+        }
+    });
     // Tauri exits the process after the event loop, bypassing ordinary stack drops.
     let mut owned = Some(service);
     app.run(move |_, event| {
@@ -257,6 +377,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_defaults_on_and_requires_a_working_tray() {
+        let home = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&home).unwrap();
+        let setting = Background(home.join("quit-on-close"));
+        assert!(setting.enabled());
+        assert!(!setting.hide_on_close(false));
+        assert!(setting.hide_on_close(true));
+        assert!(!setting.update(false).unwrap());
+        let reopened = Background(setting.0.clone());
+        assert!(!reopened.hide_on_close(true));
+        assert!(reopened.update(true).unwrap());
+        assert!(setting.hide_on_close(true));
+        std::fs::remove_dir(home).unwrap();
+    }
 
     #[test]
     fn service_uses_its_own_consent_directory_and_requested_port() {

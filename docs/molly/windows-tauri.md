@@ -20,6 +20,8 @@ Keep the server bound to loopback with separate Molly storage. Do not copy passw
 
 ## Host and installer
 
+Closing the window hides Molly in the Windows system tray by default. Agents and terminals keep running. Click the tray icon to restore the window, or right-click and choose Quit to stop the app and its server. To exit on close, turn off **Settings → Appearance → Interface → Keep running in the background**. This preference is stored in the application's local home and survives restarts.
+
 From `packages/tauri` with the sidecar in place and the app closed:
 
 ```powershell
